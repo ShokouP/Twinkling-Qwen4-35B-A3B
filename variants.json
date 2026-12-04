@@ -30,7 +30,7 @@
           "bytes": 21927599680,
           "sha256": "c678b3c769a7d370e79524aafb9651ac016fb077cc10de2523a44a7b77f79cf9",
           "repo": "Shokou1/Twinkling-Qwen4-35B-A3B",
-          "revision": "split-v1"
+          "revision": "7941953ea4b7c1a3027027ca411c2b7ebf1c3602"
         },
         "ple": {
           "name": "ple-Qwen4-35B-A3B-Q4_K_M.gguf",

@@ -1,5 +1,7 @@
 # Twinkling · Qwen4-35B-A3B
 
+**Twinkling project author** · Yian Wang
+
 A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
 
 只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
@@ -10,7 +12,7 @@ A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt 
 
 ## Why the model rereads
 
-When generating `x =`, the next token starts the value being assigned. A newline can mark the start of the next statement. Twinkling uses these boundaries as a fixed guess about where an extra pass might help. Repeating three recurrent layers followed by one sparse attention layer lets the model process the token again and query different history. The two passes share all weights. The second pass discards its cache writes so that one token advances persistent history once. Whether the extra work buys more solved tasks is an empirical question. [Design rationale in Chinese](DESIGN.md)
+When generating `x =`, the next token starts the value being assigned. A newline can mark the start of the next statement. Twinkling uses these boundaries as a fixed guess about where an extra pass might help. Repeating three recurrent layers followed by one sparse attention layer lets the model process the token again and query different history. The two passes share all weights. The second pass discards its cache writes so that one token advances persistent history once. The current verifier executes each generated target position as a one-row microbatch to match greedy decoding. This choice limits parallelism and requires separate timing. Whether the extra work buys more solved tasks is an empirical question. [Design rationale in Chinese](DESIGN.md)
 
 ## Where the extra computation goes
 
