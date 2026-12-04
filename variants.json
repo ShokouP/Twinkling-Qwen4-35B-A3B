@@ -9,7 +9,7 @@
   "quantization_sources": {
     "q4": {
       "quantization": "Q4_K_M",
-      "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+      "repo": "ggml-org/Qwen4-35B-A3B-GGUF-old",
       "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95",
       "directory": "ggml-org-Q4_K_M",
       "mtp_sidecar": {
@@ -23,7 +23,23 @@
           "bytes": 36007915136,
           "sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea"
         }
-      ]
+      ],
+      "split": {
+        "backbone": {
+          "name": "Qwen4-35B-A3B-Backbone-Q4_K_M.gguf",
+          "bytes": 21927599680,
+          "sha256": "c678b3c769a7d370e79524aafb9651ac016fb077cc10de2523a44a7b77f79cf9",
+          "repo": "Shokou1/Twinkling-Qwen4-35B-A3B",
+          "revision": "split-v1"
+        },
+        "ple": {
+          "name": "ple-Qwen4-35B-A3B-Q4_K_M.gguf",
+          "bytes": 14080315552,
+          "sha256": "dd79a408fad3f3d1ec94376c855ebf0102de870446f05570b54b7e80a0a854b6",
+          "repo": "Shokou1/Twinkling-Qwen4-35B-A3B-PLE",
+          "revision": "29cff9caae89cfac8da2242948fc0663032d720d"
+        }
+      }
     }
   },
   "variants": {

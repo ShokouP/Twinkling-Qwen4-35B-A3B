@@ -112,6 +112,7 @@ def main():
     parser.add_argument("quant", nargs="+", choices=CATALOG["quantization_sources"])
     parser.add_argument("--models", type=Path, default=Path("models"))
     parser.add_argument("--http-ranges", action="store_true")
+    parser.add_argument("--combined", action="store_true", help="Fetch the original, combined GGUF instead of the split backbone and PLE weights.")
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--shard", type=int, help="Fetch one numbered shard (starting at 1).")
     parser.add_argument("--mtp-only", action="store_true", help="Fetch just the matching ggml-org Q4 MTP head.")
@@ -128,17 +129,23 @@ def main():
     for quant in dict.fromkeys(args.quant):
         source = CATALOG["quantization_sources"][quant]
         files = source["files"] if args.shard is None else [source["files"][args.shard - 1]]
+        if source.get("split") and not args.combined:
+            if args.shard is not None:
+                parser.error("--shard is for numbered GGUF shards. Omit it for the backbone and PLE pack.")
+            files = [source["split"]["backbone"], source["split"]["ple"]]
         if args.mtp_only:
             files = [source["mtp_sidecar"]]
         for file in files:
-            print(f"Fetching {source['repo']} {file['name']} ({file['bytes']} bytes)", flush=True)
+            repo = file.get("repo", source["repo"])
+            revision = file.get("revision", source["revision"])
+            print(f"Fetching {repo} {file['name']} ({file['bytes']} bytes)", flush=True)
             root = args.models / source["directory"]
             target = root / file["name"]
             if args.http_ranges:
-                url = hf_hub_url(source["repo"], file["name"], revision=source["revision"])
+                url = hf_hub_url(repo, file["name"], revision=revision)
                 path = ranged_download(url, target, file["bytes"], args.workers, args.recover_unrecorded)
             else:
-                path = Path(hf_hub_download(source["repo"], file["name"], revision=source["revision"], local_dir=root))
+                path = Path(hf_hub_download(repo, file["name"], revision=revision, local_dir=root))
             with path.open("rb") as data:
                 digest = hashlib.file_digest(data, "sha256").hexdigest()
             recovery_index = target.with_suffix(".ranged.recovered.json")

@@ -1,0 +1,4 @@
+mini-swe-agent==2.4.6
+litellm==1.112.1
+filelock==4.3.2
+PyYAML==6.0.4

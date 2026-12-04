@@ -26,4 +26,4 @@ Qwen4 本身还有一张约 20.48B 参数的 n-gram 表，用相邻 token 查出
 
 验证时要拆开两个问题。固定输入下先比较 MTP 开关两次的贪心输出 token ID，检查被拒绝的草稿能否正确回退。再计量首 token 延迟、每个已交付 token 的耗时、草稿接受率。代码任务另用事先锁定的 DeepSWE v1.1 十题，报告逐题通过情况和生成 token 数。单个候选在十题上的结果只描述该候选；估计回读带来的收益还需在相同环境和预算下跑单遍对照。
 
-[Qwen 原始模型](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Twinkling 运行时](https://github.com/ShokouP/qwen4-reread) · [DeepSWE v1.1](https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea)
+[Qwen 原始模型](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [Twinkling 运行时](https://github.com/ShokouP/Twinkling-Qwen4-35B-A3B) · [DeepSWE v1.1](https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea)

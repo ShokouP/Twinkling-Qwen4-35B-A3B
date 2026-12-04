@@ -1,0 +1,62 @@
+{
+  "format": "GGUF v3 little-endian",
+  "alignment": 32,
+  "source": {
+    "name": "Qwen4-35B-A3B-Q4_K_M.gguf",
+    "bytes": 36007915136,
+    "sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea",
+    "tensors": 882,
+    "elements": 55518065792,
+    "tensor_bytes": 35996910080,
+    "metadata_keys": 70
+  },
+  "backbone": {
+    "name": "Qwen4-35B-A3B-Backbone-Q4_K_M.gguf",
+    "bytes": 21927599680,
+    "sha256": "c678b3c769a7d370e79524aafb9651ac016fb077cc10de2523a44a7b77f79cf9",
+    "tensors": 881,
+    "elements": 35037607040,
+    "tensor_bytes": 21916594688,
+    "metadata_keys": 70
+  },
+  "ple_sidecar": {
+    "name": "ple-Qwen4-35B-A3B-Q4_K_M.gguf",
+    "bytes": 14080315552,
+    "sha256": "dd79a408fad3f3d1ec94376c855ebf0102de870446f05570b54b7e80a0a854b6",
+    "tensors": 1,
+    "elements": 20480458752,
+    "tensor_bytes": 14080315392,
+    "metadata_keys": 1
+  },
+  "original_backbone_metadata_byte_identical": true,
+  "independent_tensor_checks": 882,
+  "tensor_inventory_sha256": "58867d12a5c51a9fbbb6475ac42c9c8517416d61acb3044b0753252759ff7b1e",
+  "tensor_inventory_encoding": "Compact JSON sorted by name. Values are [GGUF shape, ggml type ID, element count, payload bytes, payload SHA-256].",
+  "ple_tensor": {
+    "name": "per_layer_token_embd.weight",
+    "shape": [
+      128,
+      160003584
+    ],
+    "dtype": "Q5_0",
+    "dtype_id": 6,
+    "elements": 20480458752,
+    "bytes": 14080315392,
+    "sha256": "ac661491401e16f41ab40d4fbb37323cadf49d4c8a658fd3d86bf794935169f2"
+  },
+  "loader_check": {
+    "metadata_only": true,
+    "gpu_layers": 0,
+    "source_elements": 55518065792,
+    "split_elements": 55518065792,
+    "source_tensor_bytes": 35996910080,
+    "split_tensor_bytes": 35996910080,
+    "source_layers": 40,
+    "split_layers": 40,
+    "match": true,
+    "api": "llama_model_load_from_splits",
+    "image": "qwen4-reread:oneshot-v1",
+    "image_id": "sha256:da6eb0294cf7b330dc30aa866b991ff7ee8cfa2cb8f0eb25037caa4e0049f03b",
+    "ple_appended": true
+  }
+}

@@ -1,10 +1,10 @@
-# Twinkling · Qwen4-35B-A3B Reread GGUF
+# Twinkling · Qwen4-35B-A3B
 
 A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
 
 只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
 
-[中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Qwen4-35B-A3B-Reread-GGUF) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
+[中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Twinkling-Qwen4-35B-A3B) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
 
 **Source prerelease.** The real-weight correctness checks and the ten-task DeepSWE v1.1 evaluation are pending. Zero tasks have been scored. Speed and quality are open questions.
 
@@ -25,7 +25,7 @@ Layer numbers start at zero. Layers 20–22 repeat the gated delta computation f
 
 ## Build and serve
 
-Use Python 3.11+, Git, PowerShell, Docker with NVIDIA GPU support and a GPU compatible with the compiled CUDA architecture. The Dockerfile defaults to SM120. The Q4_K_M target is about 36.0 GB on disk and the MTP head about 1.29 GB. The launcher enables llama.cpp lazy mode. Use a separate clean llama.cpp checkout for this build.
+Use Python 3.11+, Git, PowerShell, Docker with NVIDIA GPU support and a GPU compatible with the compiled CUDA architecture. The Dockerfile defaults to SM120. The Q4_K_M backbone is 21.93 GB and its required n-gram table is 14.08 GB. The MTP head adds 1.29 GB. The downloader retrieves the backbone and table separately. The launcher passes the table to llama.cpp with `--ple`. [Tensor-by-tensor verification](split-verification.json) The launcher enables llama.cpp lazy mode. Use a separate clean llama.cpp checkout for this build.
 
 ```powershell
 git init llama.cpp
@@ -41,6 +41,8 @@ python serve.py reread-q4 --models ./models --port 8056 --context 36864 --reason
 The server listens on loopback. Use one text request at a time and greedy decoding (temperature 0). For the same target with speculation off, pass `--mtp-depth 0`. For the unmodified single-pass target with the same head, pass `--baseline`. The catalog pins the weights and SHA-256 digests. [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [GGUF target and head](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old)
 
 ## Evaluation
+
+[Run the ten-task evaluation locally](eval/README.md)
 
 The published manifest fixes 10 of the 113 DeepSWE v1.1 tasks, their base commits, image tags and task metadata hashes. It reuses a subset selected before evaluation. The protocol calls for one greedy agent trajectory per task at xhigh effort with an 8192-token limit per assistant call. Each task is scored separately in its official verifier environment. Infrastructure errors and completed failures are recorded separately. A result on these 10 tasks describes this subset only. [Task manifest](deepswe10.json) · [DeepSWE revision](https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea)
 

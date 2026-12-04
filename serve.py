@@ -48,7 +48,15 @@ def main():
     if args.trace_reread and (not reread or args.baseline):
         parser.error("--trace-reread requires the reread target.")
     weights = CATALOG["quantization_sources"][variant["quantization_source"]]
+    split = weights.get("split")
     model_root = (args.models / weights["directory"]).resolve()
+    if split and (args.models / split["backbone"]["name"]).is_file():
+        model_root = args.models.resolve()
+    use_split = split is not None and (
+        (model_root / split["backbone"]["name"]).is_file()
+        or not (model_root / weights["files"][0]["name"]).is_file()
+    )
+    target = split["backbone"] if use_split else weights["files"][0]
     passes = 1 if args.baseline or reread else variant["passes"]
     if args.mtp_depth < 0 or (args.mtp_depth and (passes > 2 or "mtp_sidecar" not in weights)):
         parser.error("Use a nonnegative draft depth. MTP is enabled for single-pass and 2x Q4.")
@@ -63,7 +71,8 @@ def main():
         decay_env.extend(("--env", "QWEN4_REREAD=1"))
     if args.trace_reread:
         decay_env.extend(("--env", "QWEN4_REREAD_TRACE=1"))
-    paths = [(model_root / f["name"], f["bytes"]) for f in weights["files"]]
+    target_files = [target, split["ple"]] if use_split else weights["files"]
+    paths = [(model_root / f["name"], f["bytes"]) for f in target_files]
     if args.mtp_depth:
         head = weights["mtp_sidecar"]
         paths.append((model_root / head["name"], head["bytes"]))
@@ -72,7 +81,7 @@ def main():
         parser.error(f"Missing checkpoint files: {', '.join(missing)}")
     alias = f"qwen4-loop-{args.variant}" + ("-baseline" if args.baseline else "")
     container = args.container or alias
-    model = PurePosixPath("/models") / weights["files"][0]["name"]
+    model = PurePosixPath("/models") / target["name"]
     command = [
         "docker", "run", "--rm", "--name", container, "--gpus", "all",
         "--publish", f"127.0.0.1:{args.port}:8080",
@@ -82,6 +91,8 @@ def main():
         "--ctx-size", str(args.context), "--parallel", "1", "--n-gpu-layers", "all", "--fit", "off",
         "--lazy-mode", "on", "--reasoning", "off" if args.reasoning_effort == "off" else "on", "--verbosity", "4",
     ]
+    if use_split:
+        command.extend(("--ple", str(PurePosixPath("/models") / split["ple"]["name"])))
     if args.reasoning_effort != "off":
         command.extend(("--reasoning-effort", args.reasoning_effort))
     if args.mtp_depth:
