@@ -1,6 +1,6 @@
 # Twinkling · Qwen4-35B-A3B
 
-**Twinkling project author** · Yian Wang
+**Twinkling project author** · Yian Wang (Guangzhou University)
 
 A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
 
