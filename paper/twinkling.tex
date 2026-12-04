@@ -6,9 +6,9 @@
 \usepackage{booktabs}
 \usepackage[hidelinks]{hyperref}
 \hypersetup{
-  pdftitle={Twinkling · Qwen4-35B-A3B},
+  pdftitle={Twinkling Runs Four Layers Twice for Selected Tokens and Writes History Once},
   pdfauthor={Yian Wang},
-  pdfsubject={Selective four-layer rereading with first-pass cache writes}
+  pdfsubject={An inference experiment with Qwen4-35B-A3B}
 }
 
 \newcommand{\model}{Qwen4-35B-A3B}
@@ -16,8 +16,9 @@
 \newcommand{\TopK}{\operatorname{TopK}}
 \newcommand{\MiB}{\,\mathrm{MiB}}
 
-\title{\textbf{Twinkling \texorpdfstring{\(\cdot\)}{·} Qwen4-35B-A3B}\\
-\large Selective Four-Layer Rereading with First-Pass Cache Writes}
+\title{\textbf{Twinkling Runs Four Layers Twice for Selected Tokens\\
+and Writes History Once}\\
+\large An architecture experiment with Qwen4-35B-A3B}
 \author{Yian Wang}
 \date{December 2026}
 
@@ -25,7 +26,7 @@
 \maketitle
 
 \begin{abstract}
-We study whether a frozen language model can spend additional compute at selected input-token positions and use fewer generated tokens for a correct answer. Twinkling adds one optional visit to layers 20--23 of the 40-layer \model{} text backbone. The last token of the rendered prompt always triggers the visit. During generation, an ordinary consumed token triggers it when its decoded bytes include an equals sign or a line feed. The extra visit starts from the first visit's output, reads snapshots of the preceding recurrent states, and recomputes sparse-attention queries over the keys and values already written at that position. First-visit cache writes remain authoritative within this block. A fixed half-strength residual update feeds the remaining layers. For trigger fraction \(p\), the target uses \(40+4p\) layer calls per position before speculative work. We verify that the released backbone and per-layer embedding files preserve all 882 source tensors and load together in the pinned runtime with allocation disabled. A fixed-prefix probe observes changes in selected pools at two positions above the index budget, alongside greedy top-1 disagreements between serial and grouped execution. Real-weight verification equivalence, task quality, and end-to-end efficiency remain open.
+Twinkling separates how deeply a token is processed from how often it writes to history. At selected positions, the target runs the same four layers twice. The second visit computes a new query that can select different parts of the same causal history. Only the first visit writes persistent state within those four layers. We implement this change in layers 20--23 of the frozen, 40-layer \model{} text backbone. The last rendered prompt token triggers a second visit, as does any ordinary generated token whose decoded bytes contain an equals sign or a line feed. The reread starts from the first visit's residual, uses snapshots of the preceding recurrent states and the keys and values already written, and applies a fixed half-strength correction before the remaining layers. At trigger fraction \(p\), the target makes \(40+4p\) layer calls per position before speculative work. We verify all 882 source tensors in the released backbone and embedding files and confirm CPU metadata-only assembly. An initial fixed-prefix probe observes pool reselection at two positions above the index budget and greedy top-1 disagreements between serial and grouped execution. Runtime equivalence, task quality, and end-to-end efficiency remain open.
 \end{abstract}
 
 \section{Introduction}
@@ -33,7 +34,7 @@ Autoregressive models can spend more inference compute by generating a longer an
 
 Twinkling is an inference experiment on the frozen \model{} text checkpoint \cite{qwen}. It adds a second visit to a small block containing three Gated DeltaNet (GDN) layers and one Qwen Sparse Attention (QSA) layer. The visit is triggered by token ID and request position. Equal signs and line feeds give a reproducible proxy for boundaries in mathematical derivations and code. The rule can also trigger on inconsequential formatting and miss difficult steps. Its utility is a hypothesis to be tested under a matched compute budget.
 
-A second visit updates the representation for the current prediction while keeping the block's first writes as the only committed state for that position. This design permits a new QSA query to select a different subset of the same causal history. We give the exact token rule, state ownership, cost accounting, and verification conditions. The accompanying package separates the original per-layer embedding table from the quantized backbone and makes the tensor-level equivalence check reproducible. The package audit and the preliminary runtime probe address distinct questions.
+The architectural contribution is to let a token take a deeper path without advancing the repeated block's persistent history twice. The first visit writes the token to that history. The second starts from the first visit's output, recomputes the recurrent output from pre-token snapshots, and uses a fresh QSA query to choose which earlier material to attend to. It sends an updated representation to the remaining layers. This lets us test whether repeated computation and a different selection of history can improve answer efficiency on a frozen checkpoint. We specify the gate, state ownership, cost accounting, and verification conditions for that test. A separate tensor audit checks the integrity of the released weight files.
 
 \section{Selective target computation}
 \subsection{The consumed token determines the gate}
@@ -74,7 +75,7 @@ H_t\ \xrightarrow{\,24\text{--}39\,}\ \ell_{t+1}.
 At a triggered position only, \(A_t \xrightarrow{\text{same layers }20\text{--}23} B_t\) uses
 pre-token GDN snapshots and first-visit QSA memory.
 \end{minipage}}
-\caption{One target step. The state change on the first visit belongs to the current causal prefix. On a speculative path it remains provisional until prefix commitment.}
+\caption{One target step. The extra visit can change which history the current token reads. Within the four-layer block, the first visit is the sole writer for the current position. On a speculative path, these writes remain provisional until the prefix is committed.}
 \label{fig:step}
 \end{figure}
 

@@ -6,7 +6,7 @@ A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt 
 
 只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
 
-[Technical report (PDF)](paper/twinkling.pdf) · [LaTeX source](paper/twinkling.tex) · [中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Twinkling-Qwen4-35B-A3B) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
+[Twinkling Runs Four Layers Twice for Selected Tokens and Writes History Once (PDF)](paper/twinkling.pdf) · [LaTeX source](paper/twinkling.tex) · [中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Twinkling-Qwen4-35B-A3B) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
 
 **Research preview.** The split-weight audit matched all 882 tensors. In the first real-weight probe, grouped and serial evaluation agreed on 8 of 9 greedy choices with the gate disabled. The verifier schedule was revised after that probe. Greedy equivalence of the revision, end-to-end speed and task quality are under evaluation. DeepSWE v1.1 has 0 of 10 tasks scored.
 
