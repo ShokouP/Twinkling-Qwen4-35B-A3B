@@ -1,12 +1,16 @@
-# Qwen4 Reread · GGUF inference with llama.cpp
+# Twinkling · Qwen4-35B-A3B Reread GGUF
 
 A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
 
 只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
 
-[Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
+[中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Qwen4-35B-A3B-Reread-GGUF) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
 
 **Source prerelease.** The real-weight correctness checks and the ten-task DeepSWE v1.1 evaluation are pending. Zero tasks have been scored. Speed and quality are open questions.
+
+## Why the model rereads
+
+When generating `x =`, the next token starts the value being assigned. A newline can mark the start of the next statement. Twinkling uses these boundaries as a fixed guess about where an extra pass might help. Repeating three recurrent layers followed by one sparse attention layer lets the model process the token again and query different history. The two passes share all weights. The second pass discards its cache writes so that one token advances persistent history once. Whether the extra work buys more solved tasks is an empirical question. [Design rationale in Chinese](DESIGN.md)
 
 ## Where the extra computation goes
 
@@ -34,7 +38,7 @@ python download_weights.py q4 --mtp-only --models ./models
 python serve.py reread-q4 --models ./models --port 8056 --context 36864 --reasoning-effort xhigh
 ```
 
-The server listens on loopback. Use one text request at a time and greedy decoding (temperature 0). For the same target with speculation off, pass `--mtp-depth 0`. For the unmodified single-pass target with the same head, pass `--baseline`. The catalog pins the weights and SHA-256 digests. [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [GGUF target and head](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
+The server listens on loopback. Use one text request at a time and greedy decoding (temperature 0). For the same target with speculation off, pass `--mtp-depth 0`. For the unmodified single-pass target with the same head, pass `--baseline`. The catalog pins the weights and SHA-256 digests. [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [GGUF target and head](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old)
 
 ## Evaluation
 
