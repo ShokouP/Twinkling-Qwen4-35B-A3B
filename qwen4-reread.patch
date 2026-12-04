@@ -1,0 +1,843 @@
+diff --git a/common/common.h b/common/common.h
+index e5f4fb2..9216175 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -353,6 +353,9 @@ struct common_params_speculative_draft {
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+ 
++    // The target runs gated subgraphs per token. Save one state per verify round for replay.
++    bool reread_checkpoint = false;
++
+     common_params_model mparams;
+ 
+     llama_context * ctx_tgt = nullptr;
+@@ -416,6 +419,9 @@ struct common_params_speculative {
+     }
+ 
+     uint32_t need_n_rs_seq() const {
++        if (draft.reread_checkpoint) {
++            return 0;
++        }
+         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..861e190 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2116,6 +2116,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     i_batch_end[seq_id] = k;
+                     if (i_batch_beg[seq_id] < 0) {
+                         i_batch_beg[seq_id] = k;
++                        if (params.reread_checkpoint && batch_in.tokens[k].pos[0] == 0) {
++                            // A cold prompt has no target residual before its first token.
++                            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
++                        }
+                     }
+                 }
+             }
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..8baa471 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -583,6 +583,8 @@ extern "C" {
+     //       In some cases the requested values via llama_context_params may differ from the actual values used by the context
+     //       ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+     LLAMA_API uint32_t llama_n_ctx      (const struct llama_context * ctx);
++    // Set the last token position of the rendered prompt for the single-request Qwen4 reread target.
++    LLAMA_API void llama_set_qwen4_reread_prompt_end(struct llama_context * ctx, llama_pos last_prompt_pos);
+     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index f46bb65..c14669e 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -193,6 +193,9 @@ public:
+     uint32_t get_n_outputs() const;
+     uint32_t get_n_used()    const;
+ 
++    // Single-sequence positions that must occupy a microbatch of their own.
++    std::vector<uint32_t> isolated_rows;
++
+     bool     has_spans()   const;
+     uint32_t get_n_spans() const;
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..2ad9ada 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -169,6 +169,25 @@ llama_context::llama_context(
+     // MTP uses the embd input for the hidden state
+     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
+                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
++    const char * reread_env = std::getenv("QWEN4_REREAD");
++    qwen4_reread_enabled = reread_env && std::string(reread_env) == "1" &&
++                           params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN4EXP;
++    if (qwen4_reread_enabled) {
++        if (model.hparams.n_layer() != 40 || !model.qwen4_loop_schedule.empty() || params.n_seq_max != 1) {
++            throw std::runtime_error("Qwen4 reread requires the 40-layer unexpanded target and one sequence");
++        }
++        qwen4_reread_trace = std::getenv("QWEN4_REREAD_TRACE") != nullptr;
++        const auto & vocab = model.vocab;
++        qwen4_reread_tokens.resize(vocab.n_tokens());
++        size_t gated = 0;
++        for (llama_token id = 0; id < vocab.n_tokens(); ++id) {
++            if ((vocab.token_get_attr(id) & LLAMA_TOKEN_ATTR_NORMAL) != 0) {
++                qwen4_reread_tokens[id] = vocab.token_to_piece(id).find_first_of("=\n") != std::string::npos;
++                gated += qwen4_reread_tokens[id];
++            }
++        }
++        LLAMA_LOG_INFO("Qwen4 Reread v1: %zu delimiter IDs; layers 20..23, mix=0.5\n", gated);
++    }
+     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
+     //     may need to be backend-dependent
+     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+@@ -2227,6 +2246,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+ 
++    balloc->isolated_rows.clear();
++    if (qwen4_reread_enabled && qwen4_prompt_end >= 0) {
++        const auto & batch = balloc->get_batch();
++        for (uint32_t i = 0; i < n_tokens_all; ++i) {
++            if (!batch.token || !batch.pos || batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != 0 ||
++                    (i > 0 && batch.pos[i] != batch.pos[i - 1] + 1)) {
++                LLAMA_LOG_ERROR("Qwen4 reread requires ordered single-sequence text input\n");
++                return -1;
++            }
++            if (qwen4_should_reread(batch.pos[i], batch.token[i])) {
++                balloc->isolated_rows.push_back(i);
++                if (qwen4_reread_trace) {
++                    LLAMA_LOG_INFO("Qwen4 Reread: pos=%d token=%d\n", batch.pos[i], batch.token[i]);
++                }
++            }
++        }
++    }
++
+     if (output_all) {
+         // require that all tokens are output
+         if (n_outputs_all != n_tokens_all) {
+@@ -3094,6 +3131,14 @@ ggml_cgraph * llama_context::graph_reserve(
+     return gf;
+ }
+ 
++bool llama_context::qwen4_should_reread(llama_pos pos, llama_token id) const {
++    if (qwen4_prompt_end < 0 || pos < qwen4_prompt_end) {
++        return false;
++    }
++    return pos == qwen4_prompt_end ||
++            (id >= 0 && size_t(id) < qwen4_reread_tokens.size() && qwen4_reread_tokens[id]);
++}
++
+ llm_graph_params llama_context::graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+@@ -3120,6 +3165,8 @@ llm_graph_params llama_context::graph_params(
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+         /*.res         =*/ res,
++        /*.qwen4_reread=*/ qwen4_reread_enabled && ubatch.n_tokens == 1 &&
++            (res == gf_res_reserve.get() || (ubatch.pos && ubatch.token && qwen4_should_reread(ubatch.pos[0], ubatch.token[0]))),
+     };
+ }
+ 
+@@ -4644,6 +4691,10 @@ uint32_t llama_n_ctx(const llama_context * ctx) {
+     return ctx->n_ctx();
+ }
+ 
++void llama_set_qwen4_reread_prompt_end(llama_context * ctx, llama_pos last_prompt_pos) {
++    ctx->set_qwen4_reread_prompt_end(last_prompt_pos);
++}
++
+ uint32_t llama_n_ctx_seq(const llama_context * ctx) {
+     return ctx->n_ctx_seq();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..769c2fe 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -50,6 +50,8 @@ struct llama_context {
+ 
+     ~llama_context();
+ 
++    void set_qwen4_reread_prompt_end(llama_pos pos) { qwen4_prompt_end = pos; }
++
+     // reserve a new backend scheduler (if needed)
+     // for example, when:
+     //   - changing loras
+@@ -69,6 +71,12 @@ struct llama_context {
+     uint32_t n_ctx_seq() const;
+     uint32_t n_batch()   const;
+     uint32_t n_ubatch()  const;
++
++    bool qwen4_reread_enabled = false;
++    bool qwen4_reread_trace = false;
++    llama_pos qwen4_prompt_end = -1;
++    std::vector<uint8_t> qwen4_reread_tokens;
++    bool qwen4_should_reread(llama_pos pos, llama_token id) const;
+     uint32_t n_seq_max() const;
+ 
+     uint32_t n_threads()       const;
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..a112047 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -921,9 +921,14 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    bool qwen4_reread = false;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
++        if (qwen4_reread != other.qwen4_reread) {
++            return false;
++        }
+         // first check the ubatch
+         bool can_reuse_ubatch =
+             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..9f60f58 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -81,10 +81,19 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+ 
+         while (true) {
+             llama_ubatch ubatch;
++            uint32_t limit = n_ubatch;
++            if (!balloc.isolated_rows.empty()) {
++                const uint32_t begin = balloc.get_n_used();
++                const auto & rows = balloc.isolated_rows;
++                const auto next = std::lower_bound(rows.begin(), rows.end(), begin);
++                if (next != rows.end()) {
++                    limit = *next == begin ? 1 : std::min(limit, *next - begin);
++                }
++            }
+ 
+             if (embd_all) {
+                 // if all tokens are output, split by sequence
+-                ubatch = balloc.split_seq(n_ubatch);
++                ubatch = balloc.split_seq(limit);
+             } else {
+                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+                 const bool unified = (get_mem_attn()->get_n_stream() == 1);
+@@ -94,7 +103,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                ubatch = balloc.split_equal(limit, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..a23baf4 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3182,7 +3182,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+           llm_graph_input_kpool * inp_kpool,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+-                            int   il);
++                            int   il,
++                           bool   read_only = false);
+ 
+         // dense self-attention over the cells the QSA mask keeps
+         ggml_tensor * build_attn_qsa(
+@@ -3193,7 +3194,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * sel,
+                         int64_t   n_sel,
+                           float   kq_scale,
+-                            int   il);
++                            int   il,
++                           bool   read_only);
+ 
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+@@ -3204,12 +3206,21 @@ struct llama_model_qwen4exp : public llama_model_base {
+           llm_graph_input_kpool * inp_kpool,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+-                            int   il);
++                            int   il,
++                           bool   read_only);
+ 
++        // 0: ordinary path; 1: snapshot then commit; 2: recompute from the snapshot without committing.
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+                     ggml_tensor * cur,
+-                            int   il);
++                            int   il,
++                            int   reread_pass = 0);
++
++        struct gdn_snapshot {
++            ggml_tensor * conv;
++            ggml_tensor * matrix;
++        };
++        std::map<int, gdn_snapshot> reread_gdn_snapshots;
+ 
+         ggml_tensor * build_layer_ffn(
+                     ggml_tensor * cur,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 54e7d11..f5496e3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,7 +505,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     ggml_tensor * first_pass_out = nullptr;
+-    for (int step = 0; step < n_layer; ++step) {
++    // The ordinary model visits each cache slot once. Reread only borrows
++    // layers 20..23 for this position, without allocating four depth slots.
++    const bool reread = params.qwen4_reread;
++    const int n_steps = n_layer + (reread ? 4 : 0);
++    for (int step = 0; step < n_steps; ++step) {
++        const bool second_read = reread && step >= 24 && step < 28;
++        if (reread && step == 24) {
++            first_pass_out = res_hc;
++        }
++        if (reread && step == 28) {
++            GGML_ASSERT(first_pass_out && first_pass_out->type == GGML_TYPE_F32 && res_hc->type == GGML_TYPE_F32);
++            auto * correction = ggml_sub(ctx0, res_hc, first_pass_out);
++            res_hc = ggml_add(ctx0, first_pass_out, ggml_scale(ctx0, correction, 0.5f));
++            cb(res_hc, "qwen4_reread_mix", 23);
++        }
+         if (step == model.qwen4_repeat_begin) {
+             first_pass_out = res_hc;
+         }
+@@ -519,7 +533,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+             }
+             cb(res_hc, "qwen4_second_pass_mix", step);
+         }
+-        const int il = model.qwen4_loop_schedule.empty() ? step : model.qwen4_loop_schedule.at(step);
++        const int logical_layer = reread && step >= 24 ? step - 4 : step;
++        const int il = model.qwen4_loop_schedule.empty() ? logical_layer : model.qwen4_loop_schedule.at(step);
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+@@ -542,12 +557,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
++            const int pass = reread && il >= 20 && il <= 22 ? (second_read ? 2 : 1) : 0;
++            cur = build_layer_attn_linear(inp->get_recr(), cur, il, pass);
+         } else {
+-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, second_read);
+         }
+ 
+-        if (step == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
++        if (step == n_steps - 1 && crop_before_nextn(inp_out_ids)) {
+             // everything below is per token, so drop the rows that produce no output
+             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
+@@ -838,49 +854,52 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         llm_graph_input_kpool *                 inp_kpool,
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
+-        int                                     il) {
+-    const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+-
++        int                                     il,
++        bool                                    read_only) {
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t n_idx_h = hparams.indexer_n_head;
+     const int64_t kpool   = inp_kpool->kpool;
+     const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+-    const int64_t n_new   = inp_kpool->n_new;
+ 
+     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+ 
+-    // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
+-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+-    cb(k_raw, "indexer_k_raw", il);
+-
+-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+-    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+-
+     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
+     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+ 
+-    // pool only the blocks this ubatch completes or regroups
+-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
++    if (!read_only) {
++        const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
++        const int64_t n_new = inp_kpool->n_new;
+ 
+-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+-    ggml_tensor * pooled_new = nullptr;
+-    for (int64_t i = 0; i < kpool; ++i) {
+-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+-    }
+-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
++        // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
++        ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
++        cb(k_raw, "indexer_k_raw", il);
++
++        ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
++        ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
++        ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+ 
+-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
+-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
+-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
+-    cb(pooled_new, "indexer_pool_k_new", il);
++        // pool only the blocks this ubatch completes or regroups
++        ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
++        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+ 
+-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+-    // the older pools come from the rows earlier ubatches wrote
+-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
++        ggml_tensor * pooled_new = nullptr;
++        for (int64_t i = 0; i < kpool; ++i) {
++            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
++            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
++        }
++        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
++        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
++
++        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
++        pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
++        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
++        cb(pooled_new, "indexer_pool_k_new", il);
++
++        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++    }
++
++    // The reread sees the pools completed by the first pass, including the current row.
+     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
+@@ -889,17 +908,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+     q = build_rope(q, inp_pos, il);
+-    cb(q, "indexer_q", il);
++    cb(q, read_only ? "indexer_q_reread" : "indexer_q", il);
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+-    cb(score, "indexer_score", il);
++    cb(score, read_only ? "indexer_score_reread" : "indexer_score", il);
+ 
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
++    cb(top_k, read_only ? "indexer_top_k_reread" : "indexer_top_k", il);
+ 
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+@@ -912,7 +931,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+-        cb(sel, "indexer_sel", il);
++        cb(sel, read_only ? "indexer_sel_reread" : "indexer_sel", il);
+ 
+         return sel;
+     }
+@@ -965,7 +984,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
+     sel = ggml_cont(ctx0, sel);
+-    cb(sel, "indexer_sel", il);
++    cb(sel, read_only ? "indexer_sel_reread" : "indexer_sel", il);
+ 
+     return sel;
+ }
+@@ -979,29 +998,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor *             sel,
+         int64_t                   n_sel,
+         float                     kq_scale,
+-        int                       il) {
++        int                       il,
++        bool                      read_only) {
+     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
+     if (inp->self_k_rot[il]) {
+         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+-        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+     }
+ 
+-    if (inp->self_v_rot[il]) {
+-        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+-    }
++    const auto * mctx_cur = inp->mctx;
+ 
+-    // these nodes are added to the graph together so that they are not reordered
+-    // by doing so, the number of splits in the graph is reduced
+-    // expand k later to enable rope fusion which directly writes into k-v cache
+-    ggml_build_forward_expand(gf, q_cur);
+-    ggml_build_forward_expand(gf, v_cur);
+-    ggml_build_forward_expand(gf, k_cur);
++    if (!read_only) {
++        if (inp->self_k_rot[il]) {
++            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
++        }
++        if (inp->self_v_rot[il]) {
++            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
++        }
+ 
+-    const auto * mctx_cur = inp->mctx;
++        // Expand q/v/k together to reduce graph splits and allow RoPE fusion with the KV write.
++        ggml_build_forward_expand(gf, q_cur);
++        ggml_build_forward_expand(gf, v_cur);
++        ggml_build_forward_expand(gf, k_cur);
+ 
+-    // store to KV cache
+-    {
+         const auto & k_idxs = inp->get_k_idxs();
+         const auto & v_idxs = inp->get_v_idxs();
+ 
+@@ -1036,14 +1055,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         llm_graph_input_kpool *   inp_kpool,
+         ggml_tensor *             cur,
+         ggml_tensor *             inp_pos,
+-        int                       il) {
++        int                       il,
++        bool                      read_only) {
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+ 
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+-
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
++    GGML_ASSERT(!read_only || (qsa && n_tokens == 1));
++    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, read_only) : nullptr;
+ 
+     // Qwen3Next uses a single Q projection that outputs query + gate
+     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+@@ -1057,15 +1077,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Qcur, "Qcur_normed", il);
+ 
+-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+-    cb(Kcur, "Kcur", il);
+-
+-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
+-    cb(Vcur, "Vcur", il);
+-
+-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+-    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+-    cb(Kcur, "Kcur_normed", il);
++    ggml_tensor * Kcur = nullptr;
++    ggml_tensor * Vcur = nullptr;
++    if (!read_only) {
++        Kcur = build_lora_mm(model.layers[il].wk, cur);
++        cb(Kcur, "Kcur", il);
++        Vcur = build_lora_mm(model.layers[il].wv, cur);
++        cb(Vcur, "Vcur", il);
++
++        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
++        Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
++        cb(Kcur, "Kcur_normed", il);
++    }
+ 
+     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+         ggml_element_size(Qcur_full) * n_embd_head * 2,
+@@ -1074,20 +1097,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+     cb(gate, "gate_reshaped", il);
+ 
+-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+-
+     // Apply IMRoPE
++    if (!read_only) {
++        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
++    }
+     Qcur = build_rope(Qcur, inp_pos, il);
+-    Kcur = build_rope(Kcur, inp_pos, il);
+-
++    if (!read_only) {
++        Kcur = build_rope(Kcur, inp_pos, il);
++    }
+     cb(Qcur, "Qcur", il);
+-    cb(Kcur, "Kcur", il);
+-    cb(Vcur, "Vcur", il);
++    if (!read_only) {
++        cb(Kcur, "Kcur", il);
++        cb(Vcur, "Vcur", il);
++    }
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+     if (sel) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
++        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il, read_only);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+@@ -1110,7 +1137,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        cur,
+-        int                  il) {
++        int                  il,
++        int                  reread_pass) {
+     const auto * mctx_cur = inp->mctx;
+ 
+     const int64_t d_inner      = hparams.ssm_d_inner;
+@@ -1172,10 +1200,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
+     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+ 
+-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+-            conv_kernel_size - 1, conv_channels, il);
++    const int64_t n_hist = conv_kernel_size - 1;
++    ggml_tensor * conv_input;
++    ggml_tensor * state;
++    if (reread_pass == 0) {
++        conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed, n_hist, conv_channels, il);
++        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++    } else {
++        GGML_ASSERT(reread_pass == 1 || reread_pass == 2);
++        GGML_ASSERT(n_seqs == 1 && n_seq_tokens == 1);
++        GGML_ASSERT(cparams.n_rs_seq == 0 && !cparams.rs_replay);
++        GGML_ASSERT(conv_states_all->ne[0] == n_hist * conv_channels);
++
++        if (reread_pass == 1) {
++            // build_rs can return views of cells that this pass will overwrite. Both passes
++            // read actual copies of t-1, so the first commit depends on taking the snapshot.
++            auto * conv_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
++            auto * matrix_rows = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++            gdn_snapshot snapshot{ggml_dup(ctx0, conv_rows), ggml_dup(ctx0, matrix_rows)};
++            cb(snapshot.conv, "reread_conv_snapshot", il);
++            cb(snapshot.matrix, "reread_matrix_snapshot", il);
++            const auto inserted = reread_gdn_snapshots.emplace(il, snapshot);
++            GGML_ASSERT(inserted.second);
++        }
+ 
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        const auto & snapshot = reread_gdn_snapshots.at(il);
++        auto * conv_old = ggml_reshape_3d(ctx0, snapshot.conv, n_hist, conv_channels, n_seqs);
++        conv_input = ggml_concat(ctx0, conv_old, ggml_transpose(ctx0, qkv_mixed), 0);
++        state = snapshot.matrix;
++        if (reread_pass == 1) {
++            build_conv_state_store(inp, conv_states_all, conv_input, n_hist, 0);
++        }
++    }
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+@@ -1222,7 +1278,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     cb(k_conv, "k_conv_predelta", il);
+     cb(v_conv, "v_conv_predelta", il);
+ 
+-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
++    ggml_tensor * output = reread_pass == 2
++        ? build_delta_net(q_conv, k_conv, v_conv, gate, beta, state).first
++        : build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+ 
+     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d6be656..04ddad3 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
+@@ -1108,6 +1109,11 @@ private:
+     // use server_context methods instead
+ 
+     common_params params_base;
++    bool qwen4_reread = false;
++
++    llama_state_seq_flags spec_round_flags() const {
++        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (qwen4_reread ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
++    }
+ 
+     // note: keep these alive - they determine the lifetime of the model, context, etc.
+     common_init_result_ptr llama_init;
+@@ -1255,6 +1261,27 @@ private:
+                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+         const bool has_spec = has_draft || spec_mtp;
+ 
++        const char * reread_env = std::getenv("QWEN4_REREAD");
++        qwen4_reread = reread_env && std::string(reread_env) == "1";
++        if (qwen4_reread) {
++            const auto & sp = params_base.speculative;
++            const bool mtp_or_none = std::all_of(sp.types.begin(), sp.types.end(), [](auto type) {
++                return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || type == COMMON_SPECULATIVE_TYPE_NONE;
++            });
++            if (has_mmproj || params_base.n_parallel != 1 || !mtp_or_none || has_draft != spec_mtp ||
++                    sp.has_synth() || sp.draft.probabilistic ||
++                    (spec_mtp && (sp.draft.n_max < 1 || sp.draft.n_max > 2))) {
++                SRV_ERR("%s\n", "QWEN4_REREAD requires --parallel 1, text only, and either no drafts or a paired greedy MTP head of depth 1 or 2");
++                return false;
++            }
++            params_base.speculative.draft.reread_checkpoint = true;
++            params_base.ctx_shift = false;
++            params_base.cache_ram_mib = 0;
++            params_base.cache_idle_slots = false;
++            params_base.n_ctx_checkpoints = 0;
++            params_base.n_cache_reuse = 0;
++        }
++
+         if (callback_state) {
+             std::vector<std::string> stages = {"text_model"};
+             if (has_spec) {
+@@ -1355,6 +1382,19 @@ private:
+ 
+         vocab = llama_model_get_vocab(model_tgt);
+ 
++        if (qwen4_reread) {
++            char arch[32] = {};
++            if (llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) < 0 ||
++                    std::string(arch) != "qwen4exp") {
++                SRV_ERR("%s\n", "QWEN4_REREAD requires a Qwen4 target");
++                return false;
++            }
++            if (spec_mtp && llama_n_batch(ctx_tgt) <= (uint32_t) params_base.speculative.draft.n_max) {
++                SRV_ERR("%s\n", "QWEN4_REREAD needs a logical batch large enough for the sampled token and its drafts");
++                return false;
++            }
++        }
++
+         try {
+             decision.init(model_tgt);
+         } catch (const std::exception & e) {
+@@ -1511,6 +1551,13 @@ private:
+         slots.clear();
+ 
+         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
++        if (qwen4_reread && spec_mtp) {
++            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO || llama_n_rs_seq(ctx_tgt) != 0) {
++                SRV_ERR("%s\n", "QWEN4_REREAD needs a target with checkpoint rollback and n_rs_seq=0");
++                return false;
++            }
++            ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++        }
+         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+             SRV_WRN("%s", "speculative decoding not supported by this context\n");
+         }
+@@ -1552,6 +1599,10 @@ private:
+             model_dft = nullptr;
+         }
+ 
++        if (!spec && qwen4_reread && spec_mtp) {
++            SRV_ERR("%s\n", "QWEN4_REREAD could not initialize the requested MTP head");
++            return false;
++        }
+         if (!spec && params_base.speculative.has_synth()) {
+             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+             return false;
+@@ -3004,6 +3055,11 @@ private:
+             return false;
+         }
+ 
++        if (qwen4_reread && (task.type == SERVER_TASK_TYPE_SLOT_RESTORE || task.type == SERVER_TASK_TYPE_SLOT_SAVE)) {
++            send_error(task, "QWEN4_REREAD starts each request from a cold prompt", ERROR_TYPE_NOT_SUPPORTED);
++            return true;
++        }
++
+         switch (task.type) {
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
+@@ -3014,6 +3070,11 @@ private:
+             case SERVER_TASK_TYPE_TTS:
+             case SERVER_TASK_TYPE_DECISION:
+                 {
++                    if (qwen4_reread && (task.type != SERVER_TASK_TYPE_COMPLETION || task.is_parent() ||
++                            task.is_child() || task.n_tokens_shared > 0 || task.params.sampling.temp > 0.0f)) {
++                        send_error(task, "QWEN4_REREAD supports one independent text completion at temperature 0", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
+                     if (task.need_sampling() && !decision.can_generate()) {
+                         send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                         break;
+@@ -3881,9 +3942,12 @@ private:
+                                 slot.prompt.n_tokens(),
+                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
++                        if (qwen4_reread) {
++                            GGML_ASSERT(common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec));
++                        }
+ 
+                         if (use_ckpt_dft) {
+-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, spec_round_flags());
+                         }
+ 
+                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+@@ -3927,7 +3991,7 @@ private:
+ 
+             if (ctx_dft) {
+                 if (use_ckpt_dft) {
+-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, spec_round_flags()));
+                 }
+ 
+                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+@@ -3946,7 +4010,7 @@ private:
+                 if (use_ckpt_tgt) {
+                     //const int64_t t_start = ggml_time_us();
+ 
+-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    ckpt.update_tgt(ctx_tgt, slot.id, spec_round_flags());
+ 
+                     //const int64_t t_total = ggml_time_us() - t_start;
+                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
+@@ -3958,7 +4022,7 @@ private:
+                 }
+ 
+                 if (use_ckpt_dft) {
+-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    ckpt.update_dft(ctx_dft, slot.id, spec_round_flags());
+                 }
+             }
+         });
+@@ -4014,6 +4078,10 @@ private:
+ 
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
++                        if (qwen4_reread) {
++                            slot.prompt_clear();
++                            llama_set_qwen4_reread_prompt_end(ctx_tgt, slot.task->n_tokens() - 1);
++                        }
+                         slot.stats.update_prompt_start();
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+@@ -4101,7 +4169,7 @@ private:
+                                 return;
+                             }
+ 
+-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                            if (!qwen4_reread && slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+ 
+@@ -4957,10 +5025,13 @@ private:
+ 
+                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
+ 
+-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, spec_round_flags()));
+ 
+                         if (slot.ctx_dft) {
+-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, spec_round_flags()));
++                        }
++                        if (qwen4_reread) {
++                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                         }
+ 
+                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);

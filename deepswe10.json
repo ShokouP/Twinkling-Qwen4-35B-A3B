@@ -1,0 +1,81 @@
+{
+  "version": "DeepSWE v1.1",
+  "revision": "0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea",
+  "n_all": 113,
+  "selection": "Preselected smoke task abs-stepped-slices plus random.Random(42).sample on the sorted remaining 112 official task IDs; fixed before either Qwen variant attempted DeepSWE.",
+  "modes": [
+    "reread-q4"
+  ],
+  "tasks": [
+    {
+      "id": "abs-stepped-slices",
+      "base": "cb1b3b671d0ee9fa9da9f7b02f86967953ffd10a",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh7d5m4ed35zfp7gyhx7wdahed82yw72-v1.1",
+      "language": "go",
+      "task_toml_sha256": "695397d9964aac7e49f263199375a5c829549909eacb5790dc3a5d2e5ca877c5"
+    },
+    {
+      "id": "python-statemachine-state-data-scoping",
+      "base": "8d17ba9f6ba8420cf05fddb94013bc221ed9a222",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh719np6e210pf8skawv132rw183pfyy-v1.1",
+      "language": "python",
+      "task_toml_sha256": "70834d169bc3d03bb362df6ffd41995fbb5c85abf8cc2b53c63f31562423f83a"
+    },
+    {
+      "id": "clack-async-autocomplete-options",
+      "base": "8a96e2dcd7f821d1250b58cf71c327679f94de25",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh78c5dwwna57y757p2y5ktw79836dnv-v1.1",
+      "language": "typescript",
+      "task_toml_sha256": "977c453c2c4701b1d58df42f7d11a9f9b16ae9b57c7e2522fa45c2bd14f44603"
+    },
+    {
+      "id": "aiomonitor-task-snapshots-diff",
+      "base": "b73fea2e0682803bda7531c93cd1dfb360839175",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh75rc2q0zhmsqwk7wewfwwtrx830v2n-v1.1",
+      "language": "python",
+      "task_toml_sha256": "4920836b0039b6c022f3200714a6d8107a7126a3a1354a19c66374e3aab445de"
+    },
+    {
+      "id": "tengo-destructuring-bindings",
+      "base": "3cad0da7a51b1206c6f01e3f4fbb44b976d5275c",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh7ajwvesks1d5kkpeqx7y79sd8238zn-v1.1",
+      "language": "go",
+      "task_toml_sha256": "7f2cd31f296268cbee91c276abf048b6ec6bfc730549cb9ca361d391d9fecf21"
+    },
+    {
+      "id": "gql-incremental-graphql-delivery",
+      "base": "f07c89f8f065010a36b4263eded209b2b1d37063",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh79vjbp8dv1pyk7t09zdb9xx9821628-v1.1",
+      "language": "python",
+      "task_toml_sha256": "ff09cd73d7d8159825beb009c3f11770d776ed089fc0639b732ea6cd48030793"
+    },
+    {
+      "id": "go-critic-doc-link-checker",
+      "base": "9aea378c4dccd6f4394196ad8f0873b3e84678c8",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh727w7pxd9cv476t3cxptxcg182e1e5-v1.1",
+      "language": "go",
+      "task_toml_sha256": "38ca3fb39ac476817895615ce3cf962c223e57e0e2359b64d16f19aa457b747e"
+    },
+    {
+      "id": "fastapi-implicit-head-options",
+      "base": "11614be9021aa4ac078d4d0693a8b5250a1010d8",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh7191qb52n5pfwh0a4yhahmt18343sn-v1.1",
+      "language": "python",
+      "task_toml_sha256": "4d48ce45311547285d7ad281ecfd5278abf73d3355305bce88bb889e99980f89"
+    },
+    {
+      "id": "csstree-shorthand-expansion-compression",
+      "base": "88e3d965c0b1628642a30a841745b410d6835052",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh72qraccnjwdet6ynagsccr4x82y65c-v1.1",
+      "language": "javascript",
+      "task_toml_sha256": "461fbe15ef2afa084f988e225fab1bfafeb02d7f34114b55e01fefbd66ee31e6"
+    },
+    {
+      "id": "cattrs-partial-structuring-recovery",
+      "base": "6bc4708fb9b2ac52d9a18997e923da6a58916102",
+      "image": "public.ecr.aws/d3j8x8q7/swe-bench-202605:kh7f7cahc5ddm1qzpxz13kpmrh8235pc-v1.1",
+      "language": "python",
+      "task_toml_sha256": "6c4f2907ee8a96f9a054e54cfae86fa248a37c06337cf990e3a124000a32bb0b"
+    }
+  ]
+}

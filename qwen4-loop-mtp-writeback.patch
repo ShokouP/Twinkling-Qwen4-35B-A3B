@@ -1,0 +1,74 @@
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -825,6 +825,9 @@
+ 
+     // Qwen4 loop entries are execution/cache indices. Appended entries alias weights.
+     std::vector<int32_t> qwen4_loop_schedule;
++    int32_t qwen4_repeat_begin = -1;
++    int32_t qwen4_repeat_end = -1;
++    float qwen4_repeat_weight = 1.0f;
+ 
+     // per-tensor activation precision policy
+     llama_prec_policy prec_policy;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2869,6 +2869,10 @@
+ 
+ void llama_model::configure_qwen4_loop(bool load_mtp) {
+     const char * value = std::getenv("QWEN4_LOOP_PASSES");
++    const char * decay_arg = std::getenv("QWEN4_LOOP_DECAY");
++    if (decay_arg && (!value || std::string(value) != "2")) {
++        throw std::runtime_error("QWEN4_LOOP_DECAY requires exactly two passes");
++    }
+     if (!value || std::string(value) == "1") {
+         return;
+     }
+@@ -2898,6 +2902,21 @@
+             steps > LLAMA_MAX_LAYERS) {
+         throw std::runtime_error("Qwen4 loop requires a 40-layer trunk; use a separate MTP sidecar for drafting");
+     }
++    if (decay_arg) {
++        char * tail = nullptr;
++        const double decay = std::strtod(decay_arg, &tail);
++        if (tail == decay_arg || *tail != '\0' || !std::isfinite(decay) || decay < 0.0) {
++            throw std::runtime_error("QWEN4_LOOP_DECAY must be finite and nonnegative");
++        }
++        qwen4_repeat_weight = static_cast<float>(std::exp(-decay));
++        if (qwen4_repeat_weight < 1.0f) {
++            qwen4_repeat_begin = end;
++            qwen4_repeat_end = end + width;
++        }
++        LLAMA_LOG_INFO("Qwen4 loop: second pass decay=%.17g weight=%.9g, block output before layer %d\n",
++                       decay, static_cast<double>(qwen4_repeat_weight), end);
++    }
++
+     for (int32_t il = first; il < end; ++il) {
+         if (hparams.is_ple(il) || hparams.kv_source_impl[il] != static_cast<uint32_t>(il)) {
+             throw std::runtime_error("Qwen4 loop layers must have independent cache addresses and no PLE input");
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -504,7 +504,21 @@
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    ggml_tensor * first_pass_out = nullptr;
+     for (int step = 0; step < n_layer; ++step) {
++        if (step == model.qwen4_repeat_begin) {
++            first_pass_out = res_hc;
++        }
++        if (step == model.qwen4_repeat_end) {
++            GGML_ASSERT(first_pass_out && ggml_are_same_shape(first_pass_out, res_hc));
++            if (model.qwen4_repeat_weight > 0.0f) {
++                ggml_tensor * delta = ggml_sub(ctx0, res_hc, first_pass_out);
++                res_hc = ggml_add(ctx0, first_pass_out, ggml_scale(ctx0, delta, model.qwen4_repeat_weight));
++            } else {
++                res_hc = first_pass_out;
++            }
++            cb(res_hc, "qwen4_second_pass_mix", step);
++        }
+         const int il = model.qwen4_loop_schedule.empty() ? step : model.qwen4_loop_schedule.at(step);
+         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
