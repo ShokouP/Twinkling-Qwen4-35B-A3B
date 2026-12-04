@@ -4,6 +4,8 @@
 
 A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
 
+论文中文题名：《Twinkling 为选定的 token 重算四层，历史状态只写一次》。
+
 只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
 
 [Twinkling Runs Four Layers Twice for Selected Tokens and Writes History Once (PDF)](paper/twinkling.pdf) · [LaTeX source](paper/twinkling.tex) · [中文设计思路](DESIGN.md) · [Hugging Face weights](https://huggingface.co/Shokou1/Twinkling-Qwen4-35B-A3B) · [Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
