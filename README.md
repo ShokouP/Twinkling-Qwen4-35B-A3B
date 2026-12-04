@@ -1,6 +1,10 @@
-# Qwen4 Reread
+# Qwen4 Reread · GGUF inference with llama.cpp
 
-Qwen4 Reread gives selected tokens a second pass through four middle layers of Qwen4-35B-A3B. Both passes use the same frozen weights. The first pass writes the persistent attention and recurrent state once. The official multi-token prediction (MTP) head proposes up to two tokens, which the modified target verifies.
+A training-free llama.cpp experiment for **Qwen4-35B-A3B**. On the final prompt token and on generated tokens containing `=` or a newline, the model runs layers 20–23 twice. The extra pass reuses the first pass’s cache. The official **MTP** head drafts up to two tokens for greedy speculative decoding.
+
+只给少数 token 多算四层。Qwen4 在提示词末尾，以及生成等号或换行时，再过一次中间四层。两遍共用一套权重，缓存只写一次。这个实验关心两件事：写代码能否多解出题，每个输出 token 要多花多少时间。
+
+[Build and run locally](#build-and-serve) · [How rereading works](#where-the-extra-computation-goes) · [DeepSWE evaluation](#evaluation)
 
 **Source prerelease.** The real-weight correctness checks and the ten-task DeepSWE v1.1 evaluation are pending. Zero tasks have been scored. Speed and quality are open questions.
 
