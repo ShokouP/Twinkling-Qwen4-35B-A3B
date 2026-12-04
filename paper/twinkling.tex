@@ -1,0 +1,213 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.88in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={Twinkling · Qwen4-35B-A3B},
+  pdfauthor={Yian Wang},
+  pdfsubject={Selective four-layer rereading with first-pass cache writes}
+}
+
+\newcommand{\model}{Qwen4-35B-A3B}
+\newcommand{\reread}{Twinkling}
+\newcommand{\TopK}{\operatorname{TopK}}
+\newcommand{\MiB}{\,\mathrm{MiB}}
+
+\title{\textbf{Twinkling \texorpdfstring{\(\cdot\)}{·} Qwen4-35B-A3B}\\
+\large Selective Four-Layer Rereading with First-Pass Cache Writes}
+\author{Yian Wang}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study whether a frozen language model can spend additional compute at selected input-token positions and use fewer generated tokens for a correct answer. Twinkling adds one optional visit to layers 20--23 of the 40-layer \model{} text backbone. The last token of the rendered prompt always triggers the visit. During generation, an ordinary consumed token triggers it when its decoded bytes include an equals sign or a line feed. The extra visit starts from the first visit's output, reads snapshots of the preceding recurrent states, and recomputes sparse-attention queries over the keys and values already written at that position. First-visit cache writes remain authoritative within this block. A fixed half-strength residual update feeds the remaining layers. For trigger fraction \(p\), the target uses \(40+4p\) layer calls per position before speculative work. We verify that the released backbone and per-layer embedding files preserve all 882 source tensors and load together in the pinned runtime with allocation disabled. A fixed-prefix probe observes changes in selected pools at two positions above the index budget, alongside greedy top-1 disagreements between serial and grouped execution. Real-weight verification equivalence, task quality, and end-to-end efficiency remain open.
+\end{abstract}
+
+\section{Introduction}
+Autoregressive models can spend more inference compute by generating a longer answer or by processing an existing token more deeply before choosing the next one. Recurrent-depth architectures demonstrate the second approach when the model is trained for repeated computation \cite{geiping,dory}. Retrofitting extra depth into a frozen model poses two questions. First, can its downstream layers use the revised representation? Second, what state should persist when a recurrent or attention layer processes the same position twice? The second question also determines whether speculative verification can recover an accepted causal prefix.
+
+Twinkling is an inference experiment on the frozen \model{} text checkpoint \cite{qwen}. It adds a second visit to a small block containing three Gated DeltaNet (GDN) layers and one Qwen Sparse Attention (QSA) layer. The visit is triggered by token ID and request position. Equal signs and line feeds give a reproducible proxy for boundaries in mathematical derivations and code. The rule can also trigger on inconsequential formatting and miss difficult steps. Its utility is a hypothesis to be tested under a matched compute budget.
+
+A second visit updates the representation for the current prediction while keeping the block's first writes as the only committed state for that position. This design permits a new QSA query to select a different subset of the same causal history. We give the exact token rule, state ownership, cost accounting, and verification conditions. The accompanying package separates the original per-layer embedding table from the quantized backbone and makes the tensor-level equivalence check reproducible. The package audit and the preliminary runtime probe address distinct questions.
+
+\section{Selective target computation}
+\subsection{The consumed token determines the gate}
+Let \(x_0,\ldots,x_T\) be consumed token IDs and let \(m\geq 1\) be the length of the fully rendered, tokenized prompt, including template tokens. Position \(t\) consumes \(x_t\) and produces logits for \(x_{t+1}\). Define \(d(v)\) by inspecting the raw decoded byte piece for ordinary vocabulary ID \(v\). It is 1 if the piece contains ASCII \texttt{0x3D} or \texttt{0x0A}, and 0 otherwise. Special IDs have \(d(v)=0\). The position rule is
+\begin{equation}
+g_t =
+\begin{cases}
+0, & t<m-1,\\
+1, & t=m-1,\\
+d(x_t), & t\geq m.
+\end{cases}
+\label{eq:gate}
+\end{equation}
+The prompt boundary comes from request metadata. A vocabulary lookup makes the rule independent of token-string assembly, chunk sizes, and speculative splits. A token containing both bytes produces a single trigger. Under normal generation, a selected end-of-generation token ends the request before another target step. Rejected speculative rows can be evaluated temporarily, including their gate decisions, but contribute no positions to the committed prefix.
+
+\subsection{Executing the four-layer block}
+Let \(U_t\in\mathbb{R}^{4\times 2048}\) be the four-stream residual after layer 19, with layers numbered from zero. The first visit to layers 20--23 produces \(A_t\) and the ordinary state update. When \(g_t=1\), the same weights are applied to \(A_t\) using the read and write rules below, producing \(B_t\). Layer 24 receives
+\begin{equation}
+H_t =
+\begin{cases}
+A_t, & g_t=0,\\
+A_t+\tfrac{1}{2}(B_t-A_t), & g_t=1.
+\end{cases}
+\label{eq:mix}
+\end{equation}
+The implementation mixes all four streams in FP32. Layers 0--19 and 24--39 each run once. The architecture keeps the original normalizations, expert routing, and per-layer embedding computation. The repeated block recomputes its expert routes on the reread input. The block location and mixing coefficient are fixed design choices. Neither depends on test outcomes.
+
+\begin{figure}[t]
+\centering
+\fbox{\begin{minipage}{0.92\linewidth}
+\[
+x_t\ \xrightarrow{\,0\text{--}19\,}\ U_t\
+\xrightarrow[\text{commit once}]{\,20\text{--}23\,}\ A_t\
+\xrightarrow[\,g_t=1:\ H_t=A_t+(B_t-A_t)/2\,]{\,g_t=0:\ H_t=A_t\,}\
+H_t\ \xrightarrow{\,24\text{--}39\,}\ \ell_{t+1}.
+\]
+\centering
+At a triggered position only, \(A_t \xrightarrow{\text{same layers }20\text{--}23} B_t\) uses
+pre-token GDN snapshots and first-visit QSA memory.
+\end{minipage}}
+\caption{One target step. The state change on the first visit belongs to the current causal prefix. On a speculative path it remains provisional until prefix commitment.}
+\label{fig:step}
+\end{figure}
+
+\paragraph{Gated DeltaNet.}
+For each \(i\in\{20,21,22\}\), let \(S_i^{-}\) be the persistent recurrent matrix and convolution tail immediately before consuming \(x_t\), and let \(F_i(u,S)\) return an output and an updated state. The ordinary visit computes \((a_i,S_i^{+})=F_i(u_i,S_i^{-})\). At a triggered row, a snapshot preserves \(S_i^{-}\) before the first write. The reread computes \((b_i,\widetilde S_i)=F_i(\widetilde u_i,\operatorname{snapshot}(S_i^{-}))\). Only \(S_i^{+}\) is kept. The temporary update \(\widetilde S_i\) is discarded so the convolution and recurrent histories advance by one position.
+
+\paragraph{Sparse attention.}
+At layer 23 the first visit writes the current main key and value, raw index key, and any newly completed four-token index pool. Let \(\mathcal C_t\) contain the complete pools entirely visible through position \(t\), and let \(\mathcal T_t\) contain the visible incomplete tail. The reread computes fresh index and attention queries from its input, using the same RoPE position \(t\). With \(s(q,P)\) the native index score of pool \(P\) for index query \(q\), visit \(j\) selects
+\begin{equation}
+\mathcal P_t^{(j)}
+ = \TopK_{P\in\mathcal C_t}\!\left(s(q_{t,\mathrm{idx}}^{(j)},P),
+          \min(512,|\mathcal C_t|)\right).
+\label{eq:topk}
+\end{equation}
+The main attention reads the first-visit keys and values at tokens in the selected pools and in \(\mathcal T_t\). Both queries use the same causal domain. A pool completed at \(t\) is eligible for selection. A complete future pool stays masked even if another row in a verifier batch completes it. The reread writes no keys, values, or index rows. When \(|\mathcal C_t|\leq512\), it can change attention weights but cannot add an omitted visible complete pool. Subsequent layers execute on \(H_t\) and may write downstream state that differs from the single-pass model.
+
+\section{Speculative verification and cost}
+\subsection{Greedy reference and recovery}
+The optional frozen official multi-token prediction (MTP) head reads the 8,192-dimensional four-stream target residual immediately before final mixing and uses the embedding of the next selected token. It can propose up to two additional tokens per round. The target verifies the proposals using the same \(\{g_t\}\) rule on consumed IDs. This follows the greedy special case of speculative decoding \cite{leviathan,chen}. The reference is serial greedy execution of the selected target, including rereads at its configured positions.
+
+For each round, distinguish the output cursor from the last position processed into the target cache. Starting from the last agreed prefix, commit the longest prefix of proposals that agrees with the target's greedy choices. At the first mismatch, keep the target correction, discard speculative state beyond the accepted prefix, and restore or replay from a checkpoint to the last consumed accepted position. A correction emitted at the output cursor is consumed once, before it can seed another draft. A round in which every proposal matches can emit one additional target token subject to termination and budget. Target and draft checkpoints include the state needed by their respective convolution, recurrent, attention, and index histories. The final target residual at the recovered prefix must also be available to the draft head.
+
+An induction on accepted tokens gives the ideal greedy equivalence condition. If all earlier committed inputs and state agree with the serial reference, each verified greedy choice equals the serial choice provided the evaluated row has the same causal state and chooses the same top ID. Recovery must then leave exactly the accepted state, so the induction can continue through the next round. Fixed tie handling, identical stopping rules, and numerical behavior are part of this condition. The revised schedule batches the early prompt and issues singleton target microbatches from the final prompt position onward. A verifier call can still submit and retrieve multiple logical rows. Those rows run separately in the target, which removes a source of kernel-shape differences and reduces the opportunity for parallel verification speedup. Equivalence under the revised schedule remains an empirical requirement.
+
+\subsection{Layer calls, wall time, and memory}
+For \(N\) committed input positions, let \(p=N^{-1}\sum_t g_t\). The target executes \(40N+4\sum_t g_t\) layer calls in a single traversal, with \(40+4p\) calls per committed position. This count assigns the same unit to all layer calls. Rejected verification rows, checkpoints, replay, and draft work are additional costs. Ordinary prompt prefill still runs all 40 layers, with one gated final position for a nonempty prompt.
+
+With MTP disabled, let \(F_j\) be time to the first generated token, \(D_j\) be the number of subsequent decode steps, and \(T_j\) be the mean milliseconds per such step for mode \(j\in\{0,r\}\), the single-pass and reread targets. Over a fixed workload, the first-order reread cost is \(T_r\approx T_0+p_{\mathrm{dec}}\delta+h\), where \(p_{\mathrm{dec}}\) is the decode trigger fraction, \(\delta\) is the mean incremental cost of a triggered position, and \(h\) covers graph partition and state-management overhead per step. The request is faster with rereading when, for \(D_0>0\),
+\begin{equation}
+\frac{D_r}{D_0}
+  <\frac{T_0}{T_r}-\frac{F_r-F_0}{D_0T_r}.
+\label{eq:breakeven}
+\end{equation}
+The approximation for \(T_r\) depends on context, expert routing, and the chosen kernels. The break-even inequality follows by comparing \(F_j+D_jT_j\) and includes the extra work at the prompt boundary. With MTP, use wall-clock decode time divided by actually delivered decode tokens, including unsuccessful and shortened rounds in the elapsed time. Report first-token time, full request time, and acceptance by draft step separately.
+
+The three GDN snapshots use a logical FP32 payload of
+\[
+ 3\cdot4\bigl[32\cdot128^2+(4-1)(4096+2\cdot16\cdot128)\bigr]
+ = 6{,}586{,}368\ \text{bytes}=6.28125\MiB .
+\]
+This is one copy of the pre-token matrix and convolution tail for the three repeated layers. The design has no second persistent history for these layers. Scratch state, attention scores, scheduling buffers, checkpoint storage, draft state, and allocator high-water marks add to the runtime footprint. The split file sizes below are disk sizes.
+
+\section{Implementation checks and evaluation}
+\subsection{Weight identity and loader compatibility}
+The implementation uses a pinned llama.cpp runtime \cite{llama} and frozen GGUF weights \cite{gguf}. We moved \texttt{per\_layer\_token\_embd.weight} into a one-tensor GGUF and stored the remaining 881 tensors in the backbone GGUF. The PLE tensor is the model's original \(128\times160{,}003{,}584\) Q5\_0 embedding table. The backbone retains the original 70 metadata fields byte for byte, with no numbered split metadata. The target loads both files together. The optional MTP head is the corresponding original sidecar.
+
+We independently reread both files after writing them. For all 882 tensors, the multiset of names, GGUF shapes, storage types, element counts, byte counts, and payload SHA-256 digests matches the source. A CPU-only metadata load through \texttt{llama\_model\_load\_from\_splits}, with \texttt{no\_alloc=true} and zero GPU layers, appended the PLE shard and recovered the original aggregate counts and 40 layers. Table~\ref{tab:gguf} reports the audited inventories. The release manifest records the whole-file hashes and the combined inventory hash. The loader result tests assembly. The per-tensor comparison tests weight preservation.
+
+\begin{table}[!ht]
+\centering
+\caption{Independently verified GGUF inventories. Scalar elements denote the uncompressed tensor shapes. File sizes include GGUF headers and padding.}
+\label{tab:gguf}
+\begin{tabular}{lrrr}
+\toprule
+Artifact & Tensors & Scalar elements & File bytes \\
+\midrule
+Original combined GGUF & 882 & 55,518,065,792 & 36,007,915,136 \\
+Backbone & 881 & 35,037,607,040 & 21,927,599,680 \\
+PLE table & 1 & 20,480,458,752 & 14,080,315,552 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Preliminary fixed-prefix runtime probe}
+An initial diagnostic ran the pinned real weights on a fixed token sequence with MTP disabled, using an earlier schedule that grouped ordinary rows. It compared nine positions in serial and grouped execution for each of three configurations. The two active configurations set the last prompt position to 12 or 15. Their observed grouped trigger sets were \(\{12,13,16\}\) and \(\{15,16\}\), respectively. Greedy top-1 matches were \(8/9\) with the gate disabled, \(9/9\) at boundary 12, and \(7/9\) at boundary 15. The gate-disabled divergence motivated the revised singleton schedule. The initial probe establishes neither the cause of the discrepancy nor equality of the full logits. The revised schedule still requires its own validation.
+
+A separate repeated-prose prefix had 513 eligible complete pools at each of positions 2051 and 2052. Both visits selected 512 at each position, with one eligible pool exchanged at each reread. These two observations verify that the observed selections can change under the chosen setup. They measure neither evidence relevance nor answer quality. The aggregate observer and cache acceptance checks did not pass. The formal invariance of the implementation remains unestablished, as does end-to-end equivalence between MTP on and off. The probe uses forced token sequences and is distinct from free-generation benchmarking.
+
+\subsection{Task comparisons}
+An answer-efficiency comparison should hold model files, prompt rendering, context, device placement, decoding, and stopping rules fixed between the reread and single-pass targets. The mechanism can be tested on long paired counterfactual questions in which changing one remote condition changes the correct answer. For each fixed input prefix, label the evidence pools before evaluation. Compare regular rereading with a run that reuses the first visit's selected set while retaining the second attention query. An informative outcome would link newly selected evidence and correct changes to the answer, with both effects assessed on the same prefixes. A compute-matched random gate provides a separate check on the boundary heuristic. Match trigger counts on fixed prefixes and fix the free-generation random schedule before scoring.
+
+The release also defines a ten-task local pilot drawn from a pinned revision of DeepSWE v1.1 \cite{deepswe,deepswecode}. It specifies one trajectory per task and records graded passes, graded failures, infrastructure errors, and model-generated tokens. The pilot is narrower than the full benchmark. At the same time or token budget, differences in the number of successful tasks require matched runs of both targets. No paired task result is reported here. A longer study should report task-level paired uncertainty, total generated tokens per success including failed attempts, and elapsed time per success. Fixed-prefix tests, MTP-equivalence tests, and end-to-end task measurements answer different questions and should each use an explicit denominator.
+
+\section{Related work and limitations}
+Geiping et al.\ train a recurrent-depth language model for additional work in latent space \cite{geiping}. Dory trains one checkpoint at multiple depths and studies token efficiency as depth grows \cite{dory}. LooM trains causal encoder--decoder models with a write-once global memory and shared reads across repeated layers \cite{loom}. Twinkling instead derives its read and write rules for a frozen hybrid GDN/QSA block in an existing checkpoint. Training can adapt repeated operators and downstream representations to their new inputs. That adaptation is absent here.
+
+Parallel Reconsideration revisits uncertain guesses on the drafter side and proposes additional candidates to an unchanged verifier \cite{reconsider}. Twinkling spends extra work in the target and therefore defines new target logits at triggered positions. Speculative decoding can reduce wall time only if its verified progress compensates for drafting, partitioning, and recovery. The fixed depth, coefficient, delimiter rule, and use of one quantized model limit the architectural conclusions. One especially important failure mode is a changed selection without a better answer. Another is a shorter answer that fails more often. The weight audit and two-position retrieval probe cannot determine either outcome.
+
+\section{Conclusion}
+Twinkling specifies a deterministic way to spend four additional target-layer calls at selected positions while giving the repeated block a single set of committed cache writes. The published file inventory preserves all 882 source tensors, and the pinned CPU loader reconstructs their aggregate counts. The initial fixed-prefix run shows that a second query can change a selected pool and exposes greedy disagreements in grouped target execution. Establishing a reliable reference path and measuring task success, token use, and latency against the single-pass target are the next experimental steps.
+
+\paragraph{Availability.}
+\href{https://github.com/ShokouP/Twinkling-Qwen4-35B-A3B}{Source, runtime patches, and evaluation harness}.
+\href{https://huggingface.co/Shokou1/Twinkling-Qwen4-35B-A3B}{Model artifacts and tensor verification manifest}.
+
+\begin{thebibliography}{10}
+
+\bibitem{qwen}
+Qwen Team. \emph{Qwen4-35B-A3B}. Official model card, 2026.
+\href{https://huggingface.co/Qwen/Qwen4-35B-A3B}{Hugging Face}.
+
+\bibitem{gguf}
+ggml-org. \emph{Qwen4-35B-A3B GGUF}, revision \texttt{1397301}, 2026.
+\href{https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF-old/tree/139730111990ae9f6dee8c4660d15a3b7a127c95}{Pinned quantized model files}.
+
+\bibitem{llama}
+ggml-org. \emph{llama.cpp}, revision \texttt{59b7165}, 2026.
+\href{https://github.com/ggml-org/llama.cpp/tree/59b716523f1ba73be12a9f0f51eb4c072b7fa523}{Pinned source}.
+
+\bibitem{geiping}
+Jonas Geiping et al. Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach.
+\href{https://arxiv.org/abs/2502.05171}{arXiv:2502.05171}, 2025.
+
+\bibitem{dory}
+Maxim Fishman et al. Dory1.0-4B: A Looped Normalized-GPT.
+\href{https://arxiv.org/abs/2611.03998}{arXiv:2611.03998}, 2026.
+
+\bibitem{loom}
+Lele Yang et al. LooM: Loop-Invariant Memory for Causal Encoder-Decoder Language Models.
+\href{https://arxiv.org/abs/2611.06835}{arXiv:2611.06835}, 2026.
+
+\bibitem{leviathan}
+Yaniv Leviathan, Matan Kalman, and Yossi Matias.
+Fast Inference from Transformers via Speculative Decoding.
+\emph{ICML}, 2023. \href{https://proceedings.mlr.press/v202/leviathan23a.html}{PMLR 202, 19274--19286}.
+
+\bibitem{chen}
+Charlie Chen et al. Accelerating Large Language Model Decoding with Speculative Sampling.
+\href{https://arxiv.org/abs/2302.01318}{arXiv:2302.01318}, 2023.
+
+\bibitem{reconsider}
+Hoang Anh Duy Le et al. Give the Drafter a Second Chance to Guess: Parallel Reconsideration for Speculative Decoding.
+\href{https://arxiv.org/abs/2611.05724}{arXiv:2611.05724}, 2026.
+
+\bibitem{deepswe}
+Wenqi Huang, Charley Lee, Leonard Tng, and Serena Ge.
+DeepSWE: Measuring Frontier Coding Agents on Original, Long-Horizon Engineering Tasks.
+\href{https://arxiv.org/abs/2607.07946}{arXiv:2607.07946}, 2026.
+
+\bibitem{deepswecode}
+Datacurve. \emph{DeepSWE v1.1}, revision \texttt{0b9fabb}, 2026.
+\href{https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea}{Pinned benchmark source}.
+
+\end{thebibliography}
+
+\end{document}
